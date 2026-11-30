@@ -1,4 +1,11 @@
-require('dotenv').config();
+// El proyecto guarda el archivo de entorno como `glauncher-api.env`, no como
+// `.env`: dotenv.config() sin ruta no cargaba nada y el backend arrancaba sin
+// Supabase ni credenciales OAuth.
+const rutaEnvPropia = require('path').join(__dirname, 'glauncher-api.env');
+const rutaEnvClasica = require('path').join(__dirname, '.env');
+require('dotenv').config({
+    path: require('fs').existsSync(rutaEnvPropia) ? rutaEnvPropia : rutaEnvClasica
+});
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
@@ -15,7 +22,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '7mb' }));
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret_key_dev';
+const JWT_SECRET = process.env.JWT_SECRET || process.env.SECRET_KEY || 'secret_key_dev';
 const SALT_ROUNDS = 10;
 
 // --- Configuración Nodemailer / Email HTTP para Envíos de Correo Gmail ---
@@ -561,6 +568,201 @@ const getSuccessHtml = (token, targetUrl) => `
 </html>
 `;
 
+// =========================================================================
+// OAUTH REAL (Google / Microsoft)
+// -------------------------------------------------------------------------
+// Con GOOGLE_CLIENT_ID/SECRET y MICROSOFT_CLIENT_ID/SECRET en el entorno se
+// usa el flujo OAuth de verdad. Si faltan, se mantiene el flujo demo para
+// desarrollo, pero ya no es lo que pasa por defecto en producción.
+// =========================================================================
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const MICROSOFT_CLIENT_ID = process.env.MICROSOFT_CLIENT_ID || '';
+const MICROSOFT_CLIENT_SECRET = process.env.MICROSOFT_CLIENT_SECRET || '';
+const MICROSOFT_TENANT = process.env.MICROSOFT_TENANT || 'common';
+
+const oauthConfigurado = {
+    google: !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET),
+    microsoft: !!(MICROSOFT_CLIENT_ID && MICROSOFT_CLIENT_SECRET)
+};
+
+if (!oauthConfigurado.google) console.warn('[Auth] GOOGLE_CLIENT_ID/SECRET sin configurar: Google usará el flujo demo.');
+if (!oauthConfigurado.microsoft) console.warn('[Auth] MICROSOFT_CLIENT_ID/SECRET sin configurar: Microsoft usará el flujo demo.');
+
+function baseUrlDe(req) {
+    const proto = req.headers['x-forwarded-proto'] || req.protocol;
+    return `${proto}://${req.get('host')}`;
+}
+
+function codificarEstado(returnTo) {
+    return Buffer.from(JSON.stringify({ r: returnTo || '' }), 'utf8').toString('base64url');
+}
+
+function returnToDe(req) {
+    if (req.query.state) {
+        try {
+            const datos = JSON.parse(Buffer.from(String(req.query.state), 'base64url').toString('utf8'));
+            if (datos && typeof datos.r === 'string') return datos.r;
+        } catch (_) { /* estado manipulado: se ignora */ }
+    }
+    return req.query.return_to || '';
+}
+
+function urlAutorizacion(req, provider, returnTo) {
+    const redirectUri = `${baseUrlDe(req)}/auth/${provider}/callback`;
+    const state = codificarEstado(returnTo);
+
+    if (provider === 'google') {
+        const params = new URLSearchParams({
+            client_id: GOOGLE_CLIENT_ID,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid email profile',
+            access_type: 'offline',
+            prompt: 'select_account',
+            state
+        });
+        return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+    }
+
+    const params = new URLSearchParams({
+        client_id: MICROSOFT_CLIENT_ID,
+        response_type: 'code',
+        redirect_uri: redirectUri,
+        response_mode: 'query',
+        scope: 'openid profile email User.Read',
+        state
+    });
+    return `https://login.microsoftonline.com/${MICROSOFT_TENANT}/oauth2/v2.0/authorize?${params.toString()}`;
+}
+
+async function perfilDeGoogle(req) {
+    const redirectUri = `${baseUrlDe(req)}/auth/google/callback`;
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            code: String(req.query.code || ''),
+            client_id: GOOGLE_CLIENT_ID,
+            client_secret: GOOGLE_CLIENT_SECRET,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code'
+        })
+    });
+    const tokens = await tokenRes.json();
+    if (!tokens.access_token) throw new Error(tokens.error_description || 'Google no devolvió un token.');
+
+    const info = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` }
+    }).then(r => r.json());
+
+    return { email: info.email, nombre: info.name, foto: info.picture };
+}
+
+async function perfilDeMicrosoft(req) {
+    const redirectUri = `${baseUrlDe(req)}/auth/microsoft/callback`;
+    const tokenRes = await fetch(`https://login.microsoftonline.com/${MICROSOFT_TENANT}/oauth2/v2.0/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+            code: String(req.query.code || ''),
+            client_id: MICROSOFT_CLIENT_ID,
+            client_secret: MICROSOFT_CLIENT_SECRET,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+            scope: 'openid profile email User.Read'
+        })
+    });
+    const tokens = await tokenRes.json();
+    if (!tokens.access_token) throw new Error(tokens.error_description || 'Microsoft no devolvió un token.');
+
+    const me = await fetch('https://graph.microsoft.com/v1.0/me', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` }
+    }).then(r => r.json());
+
+    return {
+        email: me.mail || me.userPrincipalName,
+        nombre: me.displayName,
+        foto: null
+    };
+}
+
+/** Hash corto y estable para derivar el usuario del correo. */
+function sufijoEstable(texto) {
+    let h = 2166136261;
+    for (let i = 0; i < texto.length; i++) {
+        h ^= texto.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36).padStart(6, '0').slice(0, 6);
+}
+
+/**
+ * Busca o crea la cuenta de Supabase para el perfil OAuth.
+ *
+ * El usuario se deriva del correo con un sufijo estable, así cada persona
+ * vuelve siempre a su misma cuenta y dos correos parecidos no se mezclan.
+ */
+async function asegurarUsuarioOAuth(provider, perfil) {
+    if (!supabaseAdmin) throw new Error('Falta SUPABASE_SERVICE_ROLE_KEY en el backend.');
+
+    const email = String(perfil.email || '').toLowerCase();
+    const base = ((email.split('@')[0] || perfil.nombre || 'player')
+        .replace(/[^a-zA-Z0-9_]/g, '')
+        .slice(0, 9)) || 'player';
+    const username = `${base}_${sufijoEstable(email || base)}`.slice(0, 16);
+
+    const { data: existente } = await supabaseAdmin
+        .from('users')
+        .select('*')
+        .eq('username', username)
+        .maybeSingle();
+
+    let user = existente;
+
+    if (!user) {
+        const { data: creado, error } = await supabaseAdmin
+            .from('users')
+            .insert({
+                username,
+                nickname: perfil.nombre || username,
+                account_type: provider,
+                register_complete: 'yes',
+                role: 'Jugador',
+                gcoins: 100,
+                status: 'Disponible',
+                profile_picture_url: perfil.foto || null
+            })
+            .select()
+            .single();
+
+        if (error) {
+            // Carrera con otro login del mismo usuario: se vuelve a leer.
+            const { data: reintento } = await supabaseAdmin
+                .from('users')
+                .select('*')
+                .eq('username', username)
+                .maybeSingle();
+            user = reintento;
+            if (!user) throw error;
+        } else {
+            user = creado;
+        }
+    }
+
+    if (!user) throw new Error(`No se pudo crear la cuenta de ${provider}.`);
+
+    if (perfil.foto && user.profile_picture_url !== perfil.foto) {
+        await supabaseAdmin
+            .from('users')
+            .update({ profile_picture_url: perfil.foto })
+            .eq('id', user.id);
+        user.profile_picture_url = perfil.foto;
+    }
+
+    return user;
+}
+
 // ==========================================
 // --- RUTAS PÚBLICAS Y DE AUTENTICACIÓN ---
 // ==========================================
@@ -890,10 +1092,10 @@ app.post('/api/auth/login', async (req, res) => {
 
 // OAuth Google / Microsoft simulados/reales
 app.get('/login/google', (req, res) => {
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.get('host');
-    const returnTo = req.query.return_to || req.headers.referer || '';
-    const redirectUri = `${protocol}://${host}/auth/google/callback?return_to=${encodeURIComponent(returnTo)}`;
+    const returnTo = req.query.return_to || req.headers.referer || process.env.FRONTEND_DASHBOARD_URL || '';
+    // Con credenciales se va al OAuth real de Google; sin ellas, flujo demo.
+    if (oauthConfigurado.google) return res.redirect(urlAutorizacion(req, 'google', returnTo));
+    const redirectUri = `${baseUrlDe(req)}/auth/google/callback?return_to=${encodeURIComponent(returnTo)}`;
     res.send(getNeonLoaderHtml('Google', redirectUri));
 });
 
@@ -906,7 +1108,11 @@ app.get('/auth/google/callback', async (req, res) => {
                 '<p>Añádela en Supabase → Project Settings → API → service_role y reinicia el servidor.</p>'
             );
         }
-        const returnTo = req.query.return_to || '';
+        if (req.query.error) {
+            const motivo = String(req.query.error_description || req.query.error).replace(/</g, '&lt;');
+            return res.status(400).send(`<h1>Inicio de sesión cancelado</h1><p>${motivo}</p>`);
+        }
+        const returnTo = returnToDe(req);
         // La app de PC pide volver con glaucher://auth. En ese caso hay que
         // devolver el token por deep link: antes se construía "null/src/html/
         // dashboard.html" porque una URL de app no tiene origin HTTP.
@@ -917,31 +1123,37 @@ app.get('/auth/google/callback', async (req, res) => {
         }
         const targetDashboard = targetHost ? `${targetHost}/src/html/dashboard.html` : '/src/html/dashboard.html';
 
-        // Sin credenciales OAuth reales configuradas, este flujo crea una cuenta
-        // demo. Se guarda en una cookie para reutilizarla: antes salía un usuario
-        // aleatorio en cada login y parecía que la cuenta y sus datos se perdían.
-        const cookies = Object.fromEntries((req.headers.cookie || '').split(';')
-            .map(parte => parte.trim().split('='))
-            .filter(par => par.length === 2));
-        const cuentaPrevia = cookies['glauncher_social_google'];
-        const demoEmail = cuentaPrevia || `gamer_${Math.floor(1000 + Math.random() * 9000)}`;
-        if (!cuentaPrevia) {
-            res.setHeader('Set-Cookie', `glauncher_social_google=${demoEmail}; Path=/; Max-Age=31536000; SameSite=Lax`);
-        }
-        let { data: user } = await supabaseAdmin.from('users').select('*').eq('username', demoEmail).maybeSingle();
+        let user;
+        if (oauthConfigurado.google && req.query.code) {
+            // Login real: se pide el perfil a Google y se busca/crea su cuenta.
+            user = await asegurarUsuarioOAuth('google', await perfilDeGoogle(req));
+        } else {
+            // Flujo demo (solo sin credenciales o sin código): cuenta estable por
+            // navegador, para no perder la sesión en cada intento.
+            const cookies = Object.fromEntries((req.headers.cookie || '').split(';')
+                .map(parte => parte.trim().split('='))
+                .filter(par => par.length === 2));
+            const cuentaPrevia = cookies['glauncher_social_google'];
+            const demoEmail = cuentaPrevia || `gamer_${Math.floor(1000 + Math.random() * 9000)}`;
+            if (!cuentaPrevia) {
+                res.setHeader('Set-Cookie', `glauncher_social_google=${demoEmail}; Path=/; Max-Age=31536000; SameSite=Lax`);
+            }
+            let { data: demoUser } = await supabaseAdmin.from('users').select('*').eq('username', demoEmail).maybeSingle();
 
-        if (!user) {
-            const { data: newUser, error } = await supabaseAdmin.from('users').insert({
-                username: demoEmail,
-                nickname: demoEmail,
-                account_type: 'google',
-                register_complete: 'yes',
-                role: 'Jugador',
-                gcoins: 100,
-                status: 'Disponible'
-            }).select().single();
-            if (error || !newUser) throw error || new Error('No se pudo crear la cuenta.');
-            user = newUser;
+            if (!demoUser) {
+                const { data: newUser, error } = await supabaseAdmin.from('users').insert({
+                    username: demoEmail,
+                    nickname: demoEmail,
+                    account_type: 'google',
+                    register_complete: 'yes',
+                    role: 'Jugador',
+                    gcoins: 100,
+                    status: 'Disponible'
+                }).select().single();
+                if (error || !newUser) throw error || new Error('No se pudo crear la cuenta.');
+                demoUser = newUser;
+            }
+            user = demoUser;
         }
 
         const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
@@ -959,10 +1171,9 @@ app.get('/auth/google/callback', async (req, res) => {
 });
 
 app.get('/login/microsoft', (req, res) => {
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.get('host');
-    const returnTo = req.query.return_to || req.headers.referer || '';
-    const redirectUri = `${protocol}://${host}/auth/microsoft/callback?return_to=${encodeURIComponent(returnTo)}`;
+    const returnTo = req.query.return_to || req.headers.referer || process.env.FRONTEND_DASHBOARD_URL || '';
+    if (oauthConfigurado.microsoft) return res.redirect(urlAutorizacion(req, 'microsoft', returnTo));
+    const redirectUri = `${baseUrlDe(req)}/auth/microsoft/callback?return_to=${encodeURIComponent(returnTo)}`;
     res.send(getNeonLoaderHtml('Microsoft', redirectUri));
 });
 
@@ -975,7 +1186,11 @@ app.get('/auth/microsoft/callback', async (req, res) => {
                 '<p>Añádela en Supabase → Project Settings → API → service_role y reinicia el servidor.</p>'
             );
         }
-        const returnTo = req.query.return_to || '';
+        if (req.query.error) {
+            const motivo = String(req.query.error_description || req.query.error).replace(/</g, '&lt;');
+            return res.status(400).send(`<h1>Inicio de sesión cancelado</h1><p>${motivo}</p>`);
+        }
+        const returnTo = returnToDe(req);
         // La app de PC pide volver con glaucher://auth. En ese caso hay que
         // devolver el token por deep link: antes se construía "null/src/html/
         // dashboard.html" porque una URL de app no tiene origin HTTP.
@@ -986,28 +1201,34 @@ app.get('/auth/microsoft/callback', async (req, res) => {
         }
         const targetDashboard = targetHost ? `${targetHost}/src/html/dashboard.html` : '/src/html/dashboard.html';
 
-        const cookies = Object.fromEntries((req.headers.cookie || '').split(';')
-            .map(parte => parte.trim().split('='))
-            .filter(par => par.length === 2));
-        const cuentaPrevia = cookies['glauncher_social_microsoft'];
-        const demoEmail = cuentaPrevia || `msft_${Math.floor(1000 + Math.random() * 9000)}`;
-        if (!cuentaPrevia) {
-            res.setHeader('Set-Cookie', `glauncher_social_microsoft=${demoEmail}; Path=/; Max-Age=31536000; SameSite=Lax`);
-        }
-        let { data: user } = await supabaseAdmin.from('users').select('*').eq('username', demoEmail).maybeSingle();
+        let user;
+        if (oauthConfigurado.microsoft && req.query.code) {
+            user = await asegurarUsuarioOAuth('microsoft', await perfilDeMicrosoft(req));
+        } else {
+            const cookies = Object.fromEntries((req.headers.cookie || '').split(';')
+                .map(parte => parte.trim().split('='))
+                .filter(par => par.length === 2));
+            const cuentaPrevia = cookies['glauncher_social_microsoft'];
+            const demoEmail = cuentaPrevia || `msft_${Math.floor(1000 + Math.random() * 9000)}`;
+            if (!cuentaPrevia) {
+                res.setHeader('Set-Cookie', `glauncher_social_microsoft=${demoEmail}; Path=/; Max-Age=31536000; SameSite=Lax`);
+            }
+            let { data: demoUser } = await supabaseAdmin.from('users').select('*').eq('username', demoEmail).maybeSingle();
 
-        if (!user) {
-            const { data: newUser, error } = await supabaseAdmin.from('users').insert({
-                username: demoEmail,
-                nickname: demoEmail,
-                account_type: 'microsoft',
-                register_complete: 'yes',
-                role: 'Jugador',
-                gcoins: 100,
-                status: 'Disponible'
-            }).select().single();
-            if (error || !newUser) throw error || new Error('No se pudo crear la cuenta.');
-            user = newUser;
+            if (!demoUser) {
+                const { data: newUser, error } = await supabaseAdmin.from('users').insert({
+                    username: demoEmail,
+                    nickname: demoEmail,
+                    account_type: 'microsoft',
+                    register_complete: 'yes',
+                    role: 'Jugador',
+                    gcoins: 100,
+                    status: 'Disponible'
+                }).select().single();
+                if (error || !newUser) throw error || new Error('No se pudo crear la cuenta.');
+                demoUser = newUser;
+            }
+            user = demoUser;
         }
 
         const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
@@ -2564,6 +2785,181 @@ app.get('/api/admin/stats', loginRequired, adminRequired, async (req, res) => {
         });
     } catch (err) {
         res.status(500).json({ message: 'Error al obtener estadísticas.' });
+    }
+});
+
+// ==========================================
+// --- DESCARGAS DEL LAUNCHER (CONTADOR) ---
+// ==========================================
+// Los botones de la web pasan por /download/:platform. El backend apunta al
+// archivo real de GitHub, guarda el clic en Supabase y redirige. Si Supabase
+// falla (o la tabla aún no existe) la descarga sigue funcionando igual.
+
+const ENLACES_DESCARGA = Object.freeze({
+    windows: 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/GLauncher-Setup-1.1.0.exe',
+    'windows-legacy': 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/GLauncher-SetupWin78-1.1.0.exe',
+    linux: 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/glauncher1.1-linux.zip',
+    android: 'https://github.com/ZYROVENT/GLauncher-Mobile/releases/download/v1.2/GLauncherV1.2.apk'
+});
+
+const REPOS_GITHUB = ['ZYROVENT/GLauncher', 'ZYROVENT/GLauncher-Mobile'];
+const cacheDescargas = { momento: 0, total: null };
+
+function plataformaDesdeArchivo(nombre) {
+    const n = String(nombre || '').toLowerCase();
+    if (n.endsWith('.apk')) return 'android';
+    if (n.includes('linux') || n.endsWith('.zip') || n.endsWith('.appimage')) return 'linux';
+    if (n.includes('win') || n.includes('setup') || n.endsWith('.exe')) return 'windows';
+    return 'otros';
+}
+
+// Suma los contadores reales de los assets publicados en GitHub. Se cachea
+// media hora: la API pública limita a 60 peticiones por hora sin token.
+async function descargasHistoricasGitHub() {
+    if (cacheDescargas.total !== null && Date.now() - cacheDescargas.momento < 30 * 60 * 1000) {
+        return cacheDescargas.total;
+    }
+    try {
+        const respuestas = await Promise.all(REPOS_GITHUB.map((repo) =>
+            fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, {
+                headers: { 'User-Agent': 'GLauncher-Web', Accept: 'application/vnd.github+json' }
+            }).then((r) => (r.ok ? r.json() : []))
+        ));
+        let total = 0;
+        for (const releases of respuestas) {
+            if (!Array.isArray(releases)) continue;
+            for (const release of releases) {
+                if (release.draft) continue;
+                for (const asset of release.assets || []) {
+                    total += Number(asset.download_count) || 0;
+                }
+            }
+        }
+        cacheDescargas.momento = Date.now();
+        cacheDescargas.total = total;
+        return total;
+    } catch (err) {
+        console.warn('[Descargas] No se pudo consultar GitHub:', err.message);
+        return cacheDescargas.total;
+    }
+}
+
+async function contarClicsDescarga(plataforma) {
+    if (!supabaseAdmin) return 0;
+    let consulta = supabaseAdmin
+        .from('launcher_downloads')
+        .select('*', { count: 'exact', head: true });
+    if (plataforma) consulta = consulta.eq('platform', plataforma);
+    const { count, error } = await consulta;
+    if (error) throw error;
+    return count || 0;
+}
+
+async function registrarDescarga(plataforma, datos = {}) {
+    if (!supabaseAdmin) return false;
+    const { error } = await supabaseAdmin.from('launcher_downloads').insert({
+        platform: String(plataforma || 'otros').slice(0, 24),
+        version: String(datos.version || '').slice(0, 32) || null,
+        source: String(datos.source || 'web').slice(0, 40),
+        user_agent: String(datos.userAgent || '').slice(0, 300)
+    });
+    if (error) throw error;
+    return true;
+}
+
+// La web avisa de cada clic con un POST ligero: así el archivo se descarga
+// directo de GitHub y no depende de que el backend esté despierto.
+app.post('/api/downloads/track', async (req, res) => {
+    const plataforma = String(req.body?.platform || '').toLowerCase();
+    if (!plataforma) {
+        return res.status(400).json({ message: 'Falta la plataforma.' });
+    }
+
+    try {
+        await registrarDescarga(plataforma, {
+            version: req.body?.version,
+            source: req.body?.source,
+            userAgent: req.headers['user-agent']
+        });
+    } catch (err) {
+        console.warn('[Descargas] No se pudo registrar el clic:', err.message);
+    }
+
+    // Siempre 204: el contador es best-effort y el navegador va a lo suyo.
+    return res.status(204).end();
+});
+
+// Enlace alternativo que cuenta y redirige. Ej.: /download/android?src=home
+app.get('/download/:platform', async (req, res) => {
+    const plataforma = String(req.params.platform || '').toLowerCase();
+    const destino = ENLACES_DESCARGA[plataforma];
+    if (!destino) {
+        return res.status(404).json({ message: 'Plataforma de descarga no válida.' });
+    }
+
+    try {
+        await registrarDescarga(plataforma, {
+            version: req.query.v,
+            source: req.query.src,
+            userAgent: req.headers['user-agent']
+        });
+    } catch (err) {
+        // Nunca se corta una descarga por el contador.
+        console.warn('[Descargas] No se pudo registrar el clic:', err.message);
+    }
+
+    return res.redirect(302, destino);
+});
+
+// Estadísticas públicas de la portada.
+app.get('/api/stats/downloads', async (req, res) => {
+    const vacio = {
+        ready: false,
+        total: 0,
+        tracked: 0,
+        by_platform: { android: 0, windows: 0, linux: 0 },
+        users: 0,
+        updated_at: new Date().toISOString()
+    };
+
+    try {
+        const historicas = await descargasHistoricasGitHub();
+
+        let clics = 0;
+        let porPlataforma = { android: 0, windows: 0, linux: 0 };
+        let usuarios = 0;
+
+        if (supabaseAdmin) {
+            try {
+                const [android, windows, linux, users] = await Promise.all([
+                    contarClicsDescarga('android'),
+                    contarClicsDescarga('windows'),
+                    contarClicsDescarga('linux'),
+                    supabaseAdmin.from('users').select('*', { count: 'exact', head: true })
+                ]);
+                porPlataforma = { android, windows, linux };
+                clics = android + windows + linux;
+                usuarios = users.count || 0;
+            } catch (dbErr) {
+                console.warn('[Descargas] Supabase no disponible para estadísticas:', dbErr.message);
+            }
+        }
+
+        // GitHub es la fuente oficial de descargas de los archivos publicados;
+        // si la API no responde se usa lo registrado por la web en Supabase.
+        const total = (historicas === null) ? clics : Math.max(historicas, clics);
+
+        return res.json({
+            ready: historicas !== null || clics > 0,
+            total,
+            tracked: clics,
+            by_platform: porPlataforma,
+            users: usuarios,
+            updated_at: new Date().toISOString()
+        });
+    } catch (err) {
+        console.error('[Descargas] Error al calcular estadísticas:', err.message);
+        return res.status(200).json(vacio);
     }
 });
 
