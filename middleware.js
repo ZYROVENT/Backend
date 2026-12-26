@@ -1264,11 +1264,20 @@ app.get('/auth/microsoft/callback', async (req, res) => {
 // Obtener datos del perfil de usuario
 app.get('/api/user_info', loginRequired, async (req, res) => {
     try {
-        const { data: user, error } = await supabase
+        let { data: user, error } = await supabase
             .from('users')
             .select('id, username, nickname, gcoins, play_time_seconds, created_at, account_type, profile_picture_url, banner_url, role, is_admin, register_complete, status, show_online, allow_requests')
             .eq('id', req.user.id)
             .single();
+
+        // Fallback si la columna banner_url aún no existe en la base de datos
+        if (error && /banner_url/i.test(String(error.message || ''))) {
+            ({ data: user, error } = await supabase
+                .from('users')
+                .select('id, username, nickname, gcoins, play_time_seconds, created_at, account_type, profile_picture_url, role, is_admin, register_complete, status, show_online, allow_requests')
+                .eq('id', req.user.id)
+                .single());
+        }
 
         if (error || !user) {
             return res.status(404).json({ message: 'Usuario no encontrado.' });
@@ -2916,7 +2925,7 @@ const ENLACES_DESCARGA = Object.freeze({
     windows: 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/GLauncher-Setup-1.1.0.exe',
     'windows-legacy': 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/GLauncher-SetupWin78-1.1.0.exe',
     linux: 'https://github.com/ZYROVENT/GLauncher/releases/download/v1.1.0/glauncher1.1-linux.zip',
-    android: 'https://github.com/ZYROVENT/GLauncher-Mobile/releases/download/v1.2/GLauncherV1.2.apk'
+    android: 'https://github.com/ZYROVENT/GLauncher-Mobile/releases/download/v1.2/app-universal-release.apk'
 });
 
 const REPOS_GITHUB = ['ZYROVENT/GLauncher', 'ZYROVENT/GLauncher-Mobile'];
