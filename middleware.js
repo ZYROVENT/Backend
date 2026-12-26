@@ -13,7 +13,7 @@ const multer = require('multer');
 const sharp = require('sharp');
 const path = require('path');
 const fs = require('fs');
-const { createClient } = require('@supabase/supabase-js');
+const { createClient } = require('./db');
 const bcrypt = require('bcryptjs');
 const Pusher = require('pusher');
 const nodemailer = require('nodemailer');
@@ -297,23 +297,32 @@ async function sendGLauncherVerificationEmail(targetEmail, code, subject, title,
     }
 }
 
-// --- Conexión a Supabase ---
-const supabaseUrl = process.env.SUPABASE_URL || 'https://ouqpeojilykkrmatijxp.supabase.co';
-const supabaseKey = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im91cXBlb2ppbHlra3JtYXRpanhwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Njk5OTc3NjgsImV4cCI6MjA4NTU3Mzc2OH0.cI5AV0N-F1B2tqvBUKgOz0T2XCF3i56K23spLb3sHHY';
-const supabase = createClient(supabaseUrl, supabaseKey);
-const supabaseAdminKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const supabaseAdmin = supabaseAdminKey
-    ? createClient(supabaseUrl, supabaseAdminKey, {
-        auth: { autoRefreshToken: false, persistSession: false }
-    })
-    : null;
+// --- Base de datos (MariaDB del panel) ---
+// Se conserva el nombre del antiguo cliente para no tocar las consultas.
+const supabaseUrl = process.env.SUPABASE_URL || 'https://ouqpeojilykkrmatijxp.supabase.co'; // solo para validar stickers antiguos
+const panelUrl = (process.env.PANEL_URL || 'https://canaima.tail824195.ts.net').replace(/\/+$/, '');
+const supabase = createClient({
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    panelUrl,
+    panelApiKey: process.env.PANEL_API_KEY,
+});
+const supabaseAdmin = supabase;
 
-if (!supabaseAdmin) {
-    console.warn(
-        '[Auth] Falta SUPABASE_SERVICE_ROLE_KEY: el inicio de sesión con Google/Microsoft ' +
-        'responderá 503 y las operaciones de administración no podrán escribir en Supabase.\n' +
-        '       Añádela al .env (Supabase → Project Settings → API → service_role).'
-    );
+console.log(
+    `[DB] MariaDB ${process.env.DB_HOST || '127.0.0.1'}:${process.env.DB_PORT || 3306}/` +
+    `${process.env.DB_NAME || 'glauncher'} · medios en ${panelUrl}`
+);
+
+// Asegurar columna banner_url en MariaDB (idempotente; no bloquea el arranque si ya existe o no hay permisos ALTER)
+if (supabase && supabase.pool) {
+    supabase.pool
+        .query('ALTER TABLE users ADD COLUMN IF NOT EXISTS `banner_url` LONGTEXT NULL')
+        .then(() => console.log('[DB] Columna users.banner_url lista.'))
+        .catch(err => console.warn('[DB] No se pudo verificar users.banner_url:', err.message));
 }
 const gameplayHeartbeats = new Map();
 
@@ -331,10 +340,10 @@ try {
     console.warn('Pusher initialization warning:', e.message);
 }
 
-// Multer storage in memory for avatars
+// Multer storage in memory for avatars and banners
 const upload = multer({ 
     storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024 } // 5MB limit
+    limits: { fileSize: 5 * 1024 * 1024, fieldSize: 5 * 1024 * 1024 } // 5MB limit
 });
 const cosmeticStickerUpload = multer({
     storage: multer.memoryStorage(),
@@ -391,9 +400,12 @@ function isCosmeticStickerConfigValid(stickerConfig, itemId) {
     if (typeof imageUrl !== 'string' || !itemId) return false;
     try {
         const url = new URL(imageUrl);
-        const storageBase = new URL(supabaseUrl);
-        if (url.origin !== storageBase.origin ||
-            url.pathname !== `/storage/v1/object/public/cosmetic-stickers/${itemId}.webp`) {
+        const panelBase = new URL(panelUrl);
+        const legacyBase = new URL(supabaseUrl);
+        const isPanelMedia = url.origin === panelBase.origin && url.pathname.startsWith('/media/');
+        const isLegacyMedia = url.origin === legacyBase.origin &&
+            url.pathname === `/storage/v1/object/public/cosmetic-stickers/${itemId}.webp`;
+        if (!isPanelMedia && !isLegacyMedia) {
             return false;
         }
     } catch {
@@ -1254,7 +1266,7 @@ app.get('/api/user_info', loginRequired, async (req, res) => {
     try {
         const { data: user, error } = await supabase
             .from('users')
-            .select('id, username, nickname, gcoins, play_time_seconds, created_at, account_type, profile_picture_url, role, is_admin, register_complete, status, show_online, allow_requests')
+            .select('id, username, nickname, gcoins, play_time_seconds, created_at, account_type, profile_picture_url, banner_url, role, is_admin, register_complete, status, show_online, allow_requests')
             .eq('id', req.user.id)
             .single();
 
@@ -1271,8 +1283,9 @@ app.get('/api/user_info', loginRequired, async (req, res) => {
             .eq('user_id', req.user.id);
         if (cosmeticsError) throw cosmeticsError;
 
-        // Formato unificado de avatar
+        // Formato unificado de avatar y banner
         user.avatar_url = user.profile_picture_url || `https://crafatar.com/avatars/${user.username}?size=100&overlay`;
+        user.banner_url = user.banner_url || null;
         user.status = user.status || 'Disponible';
         user.owned_cosmetics = (cosmetics || []).map(cosmetic => cosmetic.item_id);
         user.equipped_cosmetics = Object.fromEntries(
@@ -1755,7 +1768,7 @@ app.get('/api/users/search', loginRequired, async (req, res) => {
     try {
         const { data: users, error } = await supabaseAdmin
             .from('users')
-            .select('id, username, nickname, profile_picture_url, role, status')
+            .select('id, username, nickname, profile_picture_url, banner_url, role, status')
             .ilike('username', `%${query.trim()}%`)
             .neq('id', req.user.id)
             .limit(20);
@@ -1770,6 +1783,7 @@ app.get('/api/users/search', loginRequired, async (req, res) => {
             username: u.username,
             nickname: u.nickname || u.username,
             avatar_url: u.profile_picture_url || `https://crafatar.com/avatars/${u.username}?size=100&overlay`,
+            banner_url: u.banner_url || null,
             role: u.role || 'Jugador',
             status: u.status || 'Disponible'
         }));
@@ -1815,76 +1829,178 @@ app.post('/api/user/status', loginRequired, async (req, res) => {
     }
 });
 
-// Actualizar perfil (Username y Avatar)
-app.post('/api/user/update_profile', loginRequired, upload.single('avatar_file'), async (req, res) => {
-    if (!supabaseAdmin) {
-        return res.status(503).json({ message: 'La actualización de perfil no está configurada.' });
-    }
-    const { username, avatar_url } = req.body;
-    const updateData = {};
+// Actualizar perfil (Username, Avatar y Banner)
+const profileUpload = upload.fields([
+    { name: 'avatar_file', maxCount: 1 },
+    { name: 'banner_file', maxCount: 1 }
+]);
 
-    if (username) {
-        if (username.length > 16 || /\s/.test(username)) {
-            return res.status(400).json({ message: 'El nombre de usuario no puede tener más de 16 caracteres ni espacios.' });
+app.post(
+    '/api/user/update_profile',
+    loginRequired,
+    (req, res, next) => profileUpload(req, res, error => {
+        if (!error) return next();
+        if (error.code === 'LIMIT_FILE_SIZE' || error.code === 'LIMIT_FIELD_VALUE') {
+            return res.status(413).json({ message: 'La imagen enviada supera el límite permitido (5 MB).' });
         }
-        updateData.username = username;
-        updateData.nickname = username;
-    }
-
-    if (avatar_url) {
-        if (typeof avatar_url !== 'string' || avatar_url.length > 7 * 1024 * 1024) {
-            return res.status(400).json({ message: 'La imagen de perfil excede el tamaño permitido.' });
+        return res.status(400).json({ message: 'No se pudo leer el archivo enviado.' });
+    }),
+    async (req, res) => {
+        if (!supabaseAdmin) {
+            return res.status(503).json({ message: 'La actualización de perfil no está configurada.' });
         }
-        const isRemoteAvatar = /^https:\/\//i.test(avatar_url);
-        const dataUriMatch = avatar_url.match(/^data:image\/(png|jpeg|gif);base64,([a-z0-9+/]+={0,2})$/i);
-        if (!isRemoteAvatar && !dataUriMatch) {
-            return res.status(400).json({ message: 'La foto de perfil debe ser HTTPS o una imagen PNG, JPG o GIF válida.' });
-        }
-        if (dataUriMatch && Buffer.from(dataUriMatch[2], 'base64').length > 5 * 1024 * 1024) {
-            return res.status(400).json({ message: 'La imagen de perfil no puede superar 5 MB.' });
-        }
-        updateData.profile_picture_url = avatar_url;
-    }
+        const { username, avatar_url, banner_url } = req.body;
+        const updateData = {};
 
-    // Si se subió archivo con Multer
-    if (req.file) {
-        // En una implementación con Supabase Storage se subiría aquí; guardamos data URI o ruta
-        const base64Image = `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`;
-        updateData.profile_picture_url = base64Image;
-    }
-
-    try {
-        const { data: updatedUser, error } = await supabaseAdmin
-            .from('users')
-            .update(updateData)
-            .eq('id', req.user.id)
-            .select()
-            .single();
-
-        if (error) {
-            if (error.code === '23505') {
-                return res.status(409).json({ message: 'Ese nombre de usuario ya está en uso.' });
+        if (username) {
+            if (username.length > 16 || /\s/.test(username)) {
+                return res.status(400).json({ message: 'El nombre de usuario no puede tener más de 16 caracteres ni espacios.' });
             }
-            throw error;
-        }
-        updatedUser.avatar_url = updatedUser.profile_picture_url || `https://crafatar.com/avatars/${updatedUser.username}?size=100&overlay`;
-
-        // Si cambió el username, generar nuevo JWT
-        let newToken = null;
-        if (username && username !== req.user.username) {
-            newToken = jwt.sign({ id: req.user.id, username, role: updatedUser.role }, JWT_SECRET, { expiresIn: '7d' });
+            updateData.username = username;
+            updateData.nickname = username;
         }
 
-        res.json({
-            message: 'Perfil actualizado con éxito.',
-            user: updatedUser,
-            token: newToken
-        });
-    } catch (err) {
-        console.error('Error al actualizar perfil:', err);
-        res.status(500).json({ message: 'Error al actualizar el perfil.' });
+        if (avatar_url) {
+            if (typeof avatar_url !== 'string' || avatar_url.length > 7 * 1024 * 1024) {
+                return res.status(400).json({ message: 'La imagen de perfil excede el tamaño permitido.' });
+            }
+            const isRemoteAvatar = /^https:\/\//i.test(avatar_url);
+            const dataUriMatch = avatar_url.match(/^data:image\/(png|jpeg|gif);base64,([a-z0-9+/]+={0,2})$/i);
+            if (!isRemoteAvatar && !dataUriMatch) {
+                return res.status(400).json({ message: 'La foto de perfil debe ser HTTPS o una imagen PNG, JPG o GIF válida.' });
+            }
+            if (dataUriMatch && Buffer.from(dataUriMatch[2], 'base64').length > 5 * 1024 * 1024) {
+                return res.status(400).json({ message: 'La imagen de perfil no puede superar 5 MB.' });
+            }
+            updateData.profile_picture_url = avatar_url;
+        }
+
+        const avatarFile = req.files?.avatar_file?.[0] || null;
+        const bannerFile = req.files?.banner_file?.[0] || null;
+
+        // Si se subió avatar con Multer
+        if (avatarFile) {
+            if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(avatarFile.mimetype)) {
+                return res.status(415).json({ message: 'El avatar debe ser PNG, JPG, GIF o WebP.' });
+            }
+            const base64Image = `data:${avatarFile.mimetype};base64,${avatarFile.buffer.toString('base64')}`;
+            updateData.profile_picture_url = base64Image;
+        }
+
+        // Validación de banner por URL / preset / asset local / data URI
+        if (typeof banner_url === 'string' && banner_url.trim() && !bannerFile) {
+            const cleanBanner = banner_url.trim();
+            if (cleanBanner.length > 4.5 * 1024 * 1024) {
+                return res.status(400).json({ message: 'El banner excede el tamaño permitido (3 MB).' });
+            }
+            const isPreset = /^preset:[a-z0-9_-]{1,40}$/i.test(cleanBanner);
+            const isLocalAsset = /^\.\.\/assets\/images\/[a-z0-9/_-]+\.(png|jpe?g|gif|webp)$/i.test(cleanBanner) &&
+                !cleanBanner.slice('../assets/images/'.length).includes('..');
+            const isRemoteBanner = /^https:\/\//i.test(cleanBanner);
+            const bannerDataMatch = cleanBanner.match(/^data:image\/(png|jpeg|gif|webp);base64,([a-z0-9+/]+={0,2})$/i);
+            if (!isPreset && !isLocalAsset && !isRemoteBanner && !bannerDataMatch) {
+                return res.status(400).json({ message: 'El banner debe ser un preset válido, una URL HTTPS o una imagen PNG, JPG, GIF o WebP.' });
+            }
+            if (bannerDataMatch && Buffer.from(bannerDataMatch[2], 'base64').length > 3 * 1024 * 1024) {
+                return res.status(400).json({ message: 'El banner no puede superar los 3 MB.' });
+            }
+            updateData.banner_url = cleanBanner;
+        }
+
+        // Si se subió archivo de banner con Multer (máx 3 MB)
+        if (bannerFile) {
+            const allowedBannerMimes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+            if (!allowedBannerMimes.includes(bannerFile.mimetype)) {
+                return res.status(415).json({ message: 'El banner debe ser PNG, JPG, GIF o WebP.' });
+            }
+            if (bannerFile.size > 3 * 1024 * 1024) {
+                return res.status(413).json({ message: 'El banner no puede superar los 3 MB.' });
+            }
+
+            let outBuffer = bannerFile.buffer;
+            let outMime = bannerFile.mimetype;
+            let outExt = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' })[outMime] || 'webp';
+
+            // Optimizar imágenes estáticas con sharp; respetar GIF para no perder animación
+            if (outMime !== 'image/gif') {
+                try {
+                    const img = sharp(bannerFile.buffer, { limitInputPixels: 16777216 });
+                    const meta = await img.metadata();
+                    if (!['png', 'jpeg', 'webp'].includes(meta.format)) {
+                        return res.status(415).json({ message: 'El archivo de banner no es una imagen válida.' });
+                    }
+                    outBuffer = await img
+                        .rotate()
+                        .resize(1200, 600, { fit: 'inside', withoutEnlargement: true })
+                        .webp({ quality: 84 })
+                        .toBuffer();
+                    outMime = 'image/webp';
+                    outExt = 'webp';
+                } catch {
+                    return res.status(415).json({ message: 'El archivo de banner está dañado o no se puede procesar.' });
+                }
+            }
+
+            // Intentar subir al almacenamiento de medios del panel; si no está disponible, guardar como data URI
+            let storedUrl = null;
+            if (supabaseAdmin.storage) {
+                const objectPath = `user_${req.user.id}.${outExt}`;
+                const { error: upErr } = await supabaseAdmin.storage
+                    .from('user-banners')
+                    .upload(objectPath, outBuffer, { contentType: outMime, upsert: true });
+                if (!upErr) {
+                    const { data: pubData } = supabaseAdmin.storage
+                        .from('user-banners')
+                        .getPublicUrl(objectPath);
+                    if (pubData?.publicUrl) {
+                        storedUrl = `${pubData.publicUrl}?t=${Date.now()}`;
+                    }
+                } else {
+                    console.warn('[Banners] Almacenamiento no disponible, usando data URI:', upErr.message);
+                }
+            }
+
+            updateData.banner_url = storedUrl || `data:${outMime};base64,${outBuffer.toString('base64')}`;
+        }
+
+        if (Object.keys(updateData).length === 0) {
+            return res.status(400).json({ message: 'No se recibieron cambios para guardar.' });
+        }
+
+        try {
+            const { data: updatedUser, error } = await supabaseAdmin
+                .from('users')
+                .update(updateData)
+                .eq('id', req.user.id)
+                .select()
+                .single();
+
+            if (error) {
+                if (error.code === '23505') {
+                    return res.status(409).json({ message: 'Ese nombre de usuario ya está en uso.' });
+                }
+                throw error;
+            }
+            updatedUser.avatar_url = updatedUser.profile_picture_url || `https://crafatar.com/avatars/${updatedUser.username}?size=100&overlay`;
+            updatedUser.banner_url = updatedUser.banner_url || null;
+
+            // Si cambió el username, generar nuevo JWT
+            let newToken = null;
+            if (username && username !== req.user.username) {
+                newToken = jwt.sign({ id: req.user.id, username, role: updatedUser.role }, JWT_SECRET, { expiresIn: '7d' });
+            }
+
+            res.json({
+                message: 'Perfil y banner actualizados con éxito.',
+                user: updatedUser,
+                token: newToken
+            });
+        } catch (err) {
+            console.error('Error al actualizar perfil:', err);
+            res.status(500).json({ message: 'Error al actualizar el perfil.' });
+        }
     }
-});
+);
 
 // Actualizar contraseña
 app.post('/api/user/update_password', loginRequired, async (req, res) => {
@@ -2166,8 +2282,8 @@ app.get('/api/friends', loginRequired, async (req, res) => {
                 status,
                 user_id_1,
                 user_id_2,
-                user1:users!user_id_1(id, username, nickname, profile_picture_url, status, role),
-                user2:users!user_id_2(id, username, nickname, profile_picture_url, status, role)
+                user1:users!user_id_1(id, username, nickname, profile_picture_url, banner_url, status, role),
+                user2:users!user_id_2(id, username, nickname, profile_picture_url, banner_url, status, role)
             `)
             .or(`user_id_1.eq.${userId},user_id_2.eq.${userId}`);
 
@@ -2194,7 +2310,7 @@ app.get('/api/friends', loginRequired, async (req, res) => {
             const otherIds = [...new Set(rawFriendships.map(f => String(f.user_id_1) === String(userId) ? f.user_id_2 : f.user_id_1))];
             const { data: usersData, error: usersError } = await supabaseAdmin
                 .from('users')
-                .select('id, username, nickname, profile_picture_url, status, role')
+                .select('id, username, nickname, profile_picture_url, banner_url, status, role')
                 .in('id', otherIds);
             if (usersError) throw usersError;
 
@@ -2218,6 +2334,7 @@ app.get('/api/friends', loginRequired, async (req, res) => {
 
             if (!otherUser) return;
             otherUser.avatar_url = otherUser.avatar_url || otherUser.profile_picture_url || `https://crafatar.com/avatars/${otherUser.username}?size=100&overlay`;
+            otherUser.banner_url = otherUser.banner_url || null;
 
             if (f.status === 'accepted') {
                 friends.push(otherUser);
