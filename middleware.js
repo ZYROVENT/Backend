@@ -13,7 +13,8 @@ const multer = require('multer');
 const sharp = require('sharp');
 const path = require('path');
 const fs = require('fs');
-const { createClient } = require('./db');
+const { createClient: createMariaClient } = require('./db');
+const { createClient: createSupabaseClient } = require('@supabase/supabase-js');
 const bcrypt = require('bcryptjs');
 const Pusher = require('pusher');
 const nodemailer = require('nodemailer');
@@ -297,32 +298,70 @@ async function sendGLauncherVerificationEmail(targetEmail, code, subject, title,
     }
 }
 
-// --- Base de datos (MariaDB del panel) ---
-// Se conserva el nombre del antiguo cliente para no tocar las consultas.
-const supabaseUrl = process.env.SUPABASE_URL || 'https://ouqpeojilykkrmatijxp.supabase.co'; // solo para validar stickers antiguos
+// --- Base de datos dual: MariaDB (cuando existe DB_HOST) o Supabase (Render / fallback) ---
+// Se conserva el nombre `supabase` / `supabaseAdmin` para no tocar las consultas.
+const supabaseUrl = process.env.SUPABASE_URL || 'https://ouqpeojilykkrmatijxp.supabase.co';
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im91cXBlb2ppbHlra3JtYXRpanhwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Njk5OTc3NjgsImV4cCI6MjA4NTU3Mzc2OH0.cI5AV0N-F1B2tqvBUKgOz0T2XCF3i56K23spLb3sHHY';
+const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const panelUrl = (process.env.PANEL_URL || 'https://canaima.tail824195.ts.net').replace(/\/+$/, '');
-const supabase = createClient({
-    host: process.env.DB_HOST,
-    port: process.env.DB_PORT,
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
-    panelUrl,
-    panelApiKey: process.env.PANEL_API_KEY,
-});
-const supabaseAdmin = supabase;
+const useMariaDb = Boolean(process.env.DB_HOST && String(process.env.DB_HOST).trim());
+const DB_MODE = useMariaDb ? 'mariadb' : 'supabase';
 
-console.log(
-    `[DB] MariaDB ${process.env.DB_HOST || '127.0.0.1'}:${process.env.DB_PORT || 3306}/` +
-    `${process.env.DB_NAME || 'glauncher'} · medios en ${panelUrl}`
-);
+let supabase;
+let supabaseAdmin;
 
-// Asegurar columna banner_url en MariaDB (idempotente; no bloquea el arranque si ya existe o no hay permisos ALTER)
-if (supabase && supabase.pool) {
-    supabase.pool
-        .query('ALTER TABLE users ADD COLUMN IF NOT EXISTS `banner_url` LONGTEXT NULL')
-        .then(() => console.log('[DB] Columna users.banner_url lista.'))
-        .catch(err => console.warn('[DB] No se pudo verificar users.banner_url:', err.message));
+if (useMariaDb) {
+    supabase = createMariaClient({
+        host: process.env.DB_HOST,
+        port: process.env.DB_PORT,
+        user: process.env.DB_USER,
+        password: process.env.DB_PASSWORD,
+        database: process.env.DB_NAME,
+        panelUrl,
+        panelApiKey: process.env.PANEL_API_KEY,
+    });
+    supabaseAdmin = supabase;
+    console.log(
+        `[DB] Modo MariaDB -> ${process.env.DB_HOST}:${process.env.DB_PORT || 3306}/` +
+        `${process.env.DB_NAME || 'glauncher'} · medios en ${panelUrl}`
+    );
+
+    // Asegurar columna banner_url en MariaDB (idempotente; no bloquea el arranque)
+    if (supabase.pool) {
+        supabase.pool
+            .query('ALTER TABLE users ADD COLUMN IF NOT EXISTS `banner_url` LONGTEXT NULL')
+            .then(() => console.log('[DB] Columna users.banner_url lista.'))
+            .catch(err => console.warn('[DB] No se pudo verificar users.banner_url:', err.message));
+    }
+} else {
+    supabase = createSupabaseClient(supabaseUrl, supabaseAnonKey);
+    supabaseAdmin = supabaseServiceKey
+        ? createSupabaseClient(supabaseUrl, supabaseServiceKey, {
+            auth: { autoRefreshToken: false, persistSession: false }
+        })
+        : null;
+    console.log(`[DB] Modo Supabase -> ${supabaseUrl} (admin: ${supabaseAdmin ? 'sí' : 'falta SUPABASE_SERVICE_ROLE_KEY'})`);
+    if (!supabaseAdmin) {
+        console.warn(
+            '[Auth] Falta SUPABASE_SERVICE_ROLE_KEY: el registro, OAuth y operaciones admin ' +
+            'responderán 503 hasta configurarla en Render.'
+        );
+    }
+}
+
+function isDuplicateError(err) {
+    return Boolean(err && (err.code === '23505' || err.code === 'ER_DUP_ENTRY'));
+}
+
+function isNoRowsError(err) {
+    if (!err) return false;
+    const msg = String(err.message || '');
+    return err.code === 'PGRST116' || /no rows were returned/i.test(msg);
+}
+
+function isMissingBannerColumn(err) {
+    if (!err) return false;
+    return /banner_url/i.test(String(err.message || ''));
 }
 const gameplayHeartbeats = new Map();
 
@@ -779,7 +818,7 @@ async function asegurarUsuarioOAuth(provider, perfil) {
 // --- RUTAS PÚBLICAS Y DE AUTENTICACIÓN ---
 // ==========================================
 
-app.get('/', (req, res) => res.json({ message: 'GLauncher API Online', version: '2.0.0' }));
+app.get('/', (req, res) => res.json({ message: 'GLauncher API Online', version: '2.0.0', db: DB_MODE }));
 app.get('/api/news', (req, res) => res.json(mockData.news));
 
 // Verificación de disponibilidad de username
@@ -856,7 +895,7 @@ app.post('/api/auth/register', async (req, res) => {
 
         if (error) {
             console.error('Error Supabase al insertar usuario:', error);
-            if (error.code === '23505') {
+            if (isDuplicateError(error)) {
                 return res.status(409).json({ message: 'El nombre de usuario ya está en uso.' });
             }
             return res.status(400).json({ message: error.message || 'Error al guardar el usuario en la base de datos.' });
@@ -886,7 +925,11 @@ app.post('/api/auth/check_credentials', async (req, res) => {
             .eq('username', username)
             .maybeSingle();
 
-        if (error || !user) {
+        if (error && !isNoRowsError(error)) {
+            console.error('Error de BD en check_credentials:', error);
+            return res.status(503).json({ message: 'Servicio de base de datos no disponible temporalmente.' });
+        }
+        if (!user) {
             return res.status(401).json({ message: 'El usuario no existe o las credenciales son incorrectas.' });
         }
 
@@ -1067,7 +1110,11 @@ app.post('/api/auth/login', async (req, res) => {
             .eq('username', username)
             .single();
 
-        if (userError || !user) {
+        if (userError && !isNoRowsError(userError)) {
+            console.error('Error de BD en login:', userError);
+            return res.status(503).json({ message: 'Servicio de base de datos no disponible temporalmente.' });
+        }
+        if (!user) {
             return res.status(401).json({ message: 'Credenciales incorrectas.' });
         }
 
@@ -1775,12 +1822,21 @@ app.get('/api/users/search', loginRequired, async (req, res) => {
     }
 
     try {
-        const { data: users, error } = await supabaseAdmin
+        let { data: users, error } = await supabaseAdmin
             .from('users')
             .select('id, username, nickname, profile_picture_url, banner_url, role, status')
             .ilike('username', `%${query.trim()}%`)
             .neq('id', req.user.id)
             .limit(20);
+
+        if (isMissingBannerColumn(error)) {
+            ({ data: users, error } = await supabaseAdmin
+                .from('users')
+                .select('id, username, nickname, profile_picture_url, role, status')
+                .ilike('username', `%${query.trim()}%`)
+                .neq('id', req.user.id)
+                .limit(20));
+        }
 
         if (error) {
             console.error('Error en búsqueda de usuarios:', error);
@@ -1985,7 +2041,7 @@ app.post(
                 .single();
 
             if (error) {
-                if (error.code === '23505') {
+                if (isDuplicateError(error)) {
                     return res.status(409).json({ message: 'Ese nombre de usuario ya está en uso.' });
                 }
                 throw error;
@@ -2317,10 +2373,16 @@ app.get('/api/friends', loginRequired, async (req, res) => {
 
             // Extraer IDs únicos de los otros usuarios
             const otherIds = [...new Set(rawFriendships.map(f => String(f.user_id_1) === String(userId) ? f.user_id_2 : f.user_id_1))];
-            const { data: usersData, error: usersError } = await supabaseAdmin
+            let { data: usersData, error: usersError } = await supabaseAdmin
                 .from('users')
                 .select('id, username, nickname, profile_picture_url, banner_url, status, role')
                 .in('id', otherIds);
+            if (isMissingBannerColumn(usersError)) {
+                ({ data: usersData, error: usersError } = await supabaseAdmin
+                    .from('users')
+                    .select('id, username, nickname, profile_picture_url, status, role')
+                    .in('id', otherIds));
+            }
             if (usersError) throw usersError;
 
             const userMap = {};
