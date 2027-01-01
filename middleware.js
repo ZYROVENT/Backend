@@ -363,6 +363,35 @@ function isMissingBannerColumn(err) {
     if (!err) return false;
     return /banner_url/i.test(String(err.message || ''));
 }
+
+// Banners canónicos compartidos por la web, el móvil y el launcher de PC.
+const BANNER_PRESET_IDS = new Set([
+    'preset:cyber-grid',
+    'preset:aurora-neon',
+    'preset:shaders',
+    'preset:amanecer',
+    'preset:cerezo',
+    'preset:nether',
+    'preset:nieve'
+]);
+const BANNER_PRESET_ALIASES = {
+    '../assets/images/captcha-bg/mc-bg-1.png': 'preset:shaders',
+    '../assets/images/carousel/mc-amanecer.jpg': 'preset:amanecer',
+    '../assets/images/carousel/mc-cerezo.jpg': 'preset:cerezo',
+    '../assets/images/carousel/mc-nether.jpg': 'preset:nether',
+    '../assets/images/carousel/mc-nieve.jpg': 'preset:nieve'
+};
+
+// Convierte rutas locales viejas y mayúsculas al id canónico del preset.
+function normalizeBannerValue(value) {
+    if (typeof value !== 'string') return value;
+    const clean = value.trim();
+    if (!clean) return '';
+    const lower = clean.toLowerCase();
+    if (lower.startsWith('preset:')) return BANNER_PRESET_IDS.has(lower) ? lower : lower;
+    if (BANNER_PRESET_ALIASES[lower]) return BANNER_PRESET_ALIASES[lower];
+    return clean;
+}
 const gameplayHeartbeats = new Map();
 
 // --- Configuración de Pusher (Real-time notifications & chat) ---
@@ -1341,7 +1370,7 @@ app.get('/api/user_info', loginRequired, async (req, res) => {
 
         // Formato unificado de avatar y banner
         user.avatar_url = user.profile_picture_url || `https://crafatar.com/avatars/${user.username}?size=100&overlay`;
-        user.banner_url = user.banner_url || null;
+        user.banner_url = user.banner_url ? normalizeBannerValue(user.banner_url) : null;
         user.status = user.status || 'Disponible';
         user.owned_cosmetics = (cosmetics || []).map(cosmetic => cosmetic.item_id);
         user.equipped_cosmetics = Object.fromEntries(
@@ -1952,18 +1981,23 @@ app.post(
             updateData.profile_picture_url = base64Image;
         }
 
-        // Validación de banner por URL / preset / asset local / data URI
+        // Banner vacío = quitarlo de la cuenta (el móvil lo usa al pulsar QUITAR).
+        if (typeof banner_url === 'string' && !bannerFile && banner_url.trim() === '') {
+            updateData.banner_url = null;
+        }
+
+        // Validación de banner por URL / preset / data URI.
+        // Las rutas locales viejas de la web se guardan como preset canónico.
         if (typeof banner_url === 'string' && banner_url.trim() && !bannerFile) {
-            const cleanBanner = banner_url.trim();
-            if (cleanBanner.length > 4.5 * 1024 * 1024) {
+            const rawBanner = banner_url.trim();
+            const cleanBanner = normalizeBannerValue(rawBanner);
+            if (rawBanner.length > 4.5 * 1024 * 1024) {
                 return res.status(400).json({ message: 'El banner excede el tamaño permitido (3 MB).' });
             }
             const isPreset = /^preset:[a-z0-9_-]{1,40}$/i.test(cleanBanner);
-            const isLocalAsset = /^\.\.\/assets\/images\/[a-z0-9/_-]+\.(png|jpe?g|gif|webp)$/i.test(cleanBanner) &&
-                !cleanBanner.slice('../assets/images/'.length).includes('..');
             const isRemoteBanner = /^https:\/\//i.test(cleanBanner);
             const bannerDataMatch = cleanBanner.match(/^data:image\/(png|jpeg|gif|webp);base64,([a-z0-9+/]+={0,2})$/i);
-            if (!isPreset && !isLocalAsset && !isRemoteBanner && !bannerDataMatch) {
+            if (!isPreset && !isRemoteBanner && !bannerDataMatch) {
                 return res.status(400).json({ message: 'El banner debe ser un preset válido, una URL HTTPS o una imagen PNG, JPG, GIF o WebP.' });
             }
             if (bannerDataMatch && Buffer.from(bannerDataMatch[2], 'base64').length > 3 * 1024 * 1024) {
@@ -2010,12 +2044,14 @@ app.post(
             let storedUrl = null;
             if (supabaseAdmin.storage) {
                 const objectPath = `user_${req.user.id}.${outExt}`;
+                // Mismo bucket público que usa el móvil (SupabaseStorage.uploadBanner).
+                const bucket = 'banners';
                 const { error: upErr } = await supabaseAdmin.storage
-                    .from('user-banners')
+                    .from(bucket)
                     .upload(objectPath, outBuffer, { contentType: outMime, upsert: true });
                 if (!upErr) {
                     const { data: pubData } = supabaseAdmin.storage
-                        .from('user-banners')
+                        .from(bucket)
                         .getPublicUrl(objectPath);
                     if (pubData?.publicUrl) {
                         storedUrl = `${pubData.publicUrl}?t=${Date.now()}`;

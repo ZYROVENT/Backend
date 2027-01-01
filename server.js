@@ -2,6 +2,7 @@ const http = require('http');
 const { app } = require('./middleware.js');
 const gmusicRoutes = require('./gmusicmb.js'); // Búsqueda antigua (web)
 const musicRoutes = require('./music.js');       // GMusic para el launcher
+const skinsRoutes = require('./skins.js');       // Skins de GLauncher (Java Agent)
 const { attachRelay } = require('./relay.js');   // LAN Relay WebSocket
 
 const PORT = process.env.PORT || 3000;
@@ -12,6 +13,9 @@ app.use('/search', gmusicRoutes);
 
 // Música del launcher: búsqueda, resolución y streaming.
 app.use('/api/music', musicRoutes);
+
+// Skins personalizadas de GLauncher: /api/skins/:username
+app.use(skinsRoutes);
 
 // ── Servidor HTTP (compartido con WebSocket) ──────────────────────────────────
 const server = http.createServer(app);

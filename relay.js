@@ -21,8 +21,10 @@
 const { WebSocketServer } = require('ws');
 const { randomUUID } = require('crypto');
 
-// rooms: code → { host: ws, peers: Map<peerId, ws> }
+// rooms: code → { host: ws, peers: Map<peerId, ws>, hostUsername: string, version: string, motd: string, createdAt: number }
 const rooms = new Map();
+// invites: toLower -> Array<{ from, code, version, motd, createdAt }>
+const invites = new Map();
 
 function makeCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -51,6 +53,51 @@ function attachRelay(httpServer, app) {
         });
     });
 
+    // Lista salas activas (filtra por ?friends=user1,user2 para mundos de amigos sin código)
+    app.get('/api/lan/rooms', (req, res) => {
+        const friendsParam = String(req.query.friends || '').trim();
+        const filterSet = friendsParam
+            ? new Set(friendsParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))
+            : null;
+        const list = [];
+        for (const [code, r] of rooms.entries()) {
+            const hostLower = String(r.hostUsername || '').toLowerCase();
+            if (filterSet && (!hostLower || !filterSet.has(hostLower))) continue;
+            list.push({
+                code,
+                hostUsername: r.hostUsername || 'Jugador',
+                version: r.version || '',
+                motd: r.motd || 'Mundo LAN de GLauncher',
+                players: r.peers.size + 1
+            });
+        }
+        res.json({ rooms: list });
+    });
+
+    // Enviar invitación directa a un amigo
+    app.post('/api/lan/invite', require('express').json(), (req, res) => {
+        const from = String(req.body?.from || '').trim();
+        const to = String(req.body?.to || '').trim().toLowerCase();
+        const code = String(req.body?.code || '').trim().toUpperCase();
+        const version = String(req.body?.version || '').trim();
+        const motd = String(req.body?.motd || 'Mundo LAN de GLauncher').trim();
+        if (!from || !to || !code) return res.status(400).json({ error: 'Faltan from, to o code' });
+        if (!rooms.has(code)) return res.status(404).json({ error: 'La sala ya no está activa' });
+        const queue = invites.get(to) || [];
+        queue.push({ from, code, version, motd, createdAt: Date.now() });
+        invites.set(to, queue.slice(-10));
+        res.json({ ok: true });
+    });
+
+    // Consultar y limpiar invitaciones pendientes (expiran a los 2 min)
+    app.get('/api/lan/invites/:username', (req, res) => {
+        const user = String(req.params.username || '').trim().toLowerCase();
+        const now = Date.now();
+        const queue = (invites.get(user) || []).filter((inv) => now - inv.createdAt < 120_000 && rooms.has(inv.code));
+        invites.delete(user);
+        res.json({ invites: queue });
+    });
+
     const wss = new WebSocketServer({ server: httpServer, path: '/relay' });
 
     wss.on('connection', (ws, req) => {
@@ -58,7 +105,11 @@ function attachRelay(httpServer, app) {
         const role = url.searchParams.get('role');
 
         if (role === 'host') {
-            handleHost(ws);
+            handleHost(ws, {
+                hostUsername: url.searchParams.get('user') || '',
+                version: url.searchParams.get('version') || '',
+                motd: url.searchParams.get('motd') || 'Mundo LAN de GLauncher'
+            });
         } else if (role === 'join') {
             const code = (url.searchParams.get('room') || '').toUpperCase().trim();
             handleJoin(ws, code);
@@ -71,11 +122,18 @@ function attachRelay(httpServer, app) {
 }
 
 // ——— HOST ———————————————————————————————————————————
-function handleHost(ws) {
+function handleHost(ws, meta = {}) {
     const code = makeCode();
     const peers = new Map();
-    rooms.set(code, { host: ws, peers });
-    console.log(`[Relay] Nueva sala: ${code}`);
+    rooms.set(code, {
+        host: ws,
+        peers,
+        hostUsername: meta.hostUsername || '',
+        version: meta.version || '',
+        motd: meta.motd || 'Mundo LAN de GLauncher',
+        createdAt: Date.now()
+    });
+    console.log(`[Relay] Nueva sala: ${code} (${meta.hostUsername || 'anónimo'})`);
 
     send(ws, { type: 'room', code });
 
